@@ -4,6 +4,71 @@ What to check in an application when it moves to a release with changes
 under "### Breaking" in RELEASE.md. Releases that are not listed need no
 change.
 
+## v0.14.0
+
+### `Close` is bounded; `Shutdown(ctx)`
+
+Before v0.14.0 `Server.Close`, `implicit.Endpoint.Close`,
+`implicit.Connection.Close`, `scanner.Scanner.Close` and `scanner.IO.Close`
+waited for the application code in progress (a request handler, the
+Authorizer, `Produce`, `OnData`, a reopen attempt in the client's
+`Dialer`) until it returned. From v0.14.0 they wait for it until
+`WithCloseTimeout` (5 s by default; the scanner's `Close` also within its
+context), then stop waiting for the goroutines inside application code.
+
+- An application whose handlers or callbacks may take longer than 5 s to
+  return after `Close` sets `WithCloseTimeout` (server, I/O endpoint,
+  scanner), or calls `Shutdown(ctx)` with the bound it wants.
+- Past the bound, what an abandoned call returns is not used: a handler's
+  reply is not sent, the Authorizer's decision refuses, a `Produce`'s data
+  is not sent, and a connection that a scanner's reopen attempt opens is
+  closed again. The goroutine runs until the call returns; `Abandoned`
+  counts it, and `Close` logs it at Warn level.
+- `Close` still returns nil (`Endpoint.Close`: the error of closing its
+  socket). `Shutdown` returns an error that matches `ethernetip.ErrClosed`
+  and the context's error when it abandoned application code.
+- Application code that only reads state and returns promptly, as the
+  callbacks' documentation asks, needs no change.
+
+### The client's state handler hears of `StateConnecting` after the attempt
+
+Before v0.14.0 `Client.Connect` reported `StateConnecting` to the
+`WithStateHandler` function before it dialed, holding a lock of the client
+for the whole attempt, and the handler had to not call the client. From
+v0.14.0 the handler is called once the attempt ended, on the goroutine
+that made it: `StateConnecting`, then `StateConnected` or
+`StateDisconnected`, one state change at a time and in the order they
+happened, with no lock held.
+
+- A handler that starts a timer or shows progress at `StateConnecting`
+  now sees it just before the outcome. An application that needs to know
+  that an attempt is in progress reads `Client.State`, which says
+  `StateConnecting` during the dial, as before.
+- The handler may call the client: `Connect` returns at once when
+  connected, and a request sent from it at `StateConnected` is answered.
+- Concurrent calls of `Connect`, and requests reconnecting with
+  `WithAutoReconnect`, wait for the attempt in progress within their own
+  context and return its result, instead of dialing again after it.
+- When `Close` runs during an attempt, the attempt reports
+  `StateConnecting` and then `StateDisconnected` when it ends.
+
+### The client reports dropped packets off its reader, coalesced
+
+Before v0.14.0 the client's session reader called `Metrics.OnDecodeError`
+for every malformed SendUnitData, and logged every packet it dropped. From
+v0.14.0 it counts them (`Client.Drops`), and a goroutine of the client
+reports them: one log entry per reason with a `count`, and one
+`OnDecodeError` call for the malformed packets since the previous call,
+with the latest error.
+
+- An application that counts `OnDecodeError` calls to count malformed
+  packets reads `Client.Drops().Malformed` instead.
+- `OnDecodeError` for a dropped packet runs on another goroutine than the
+  request that is answered after it: a test that checks it right after the
+  request waits for it.
+- `OnDecodeError` for a malformed reply to a request is still called on
+  the request's goroutine, as before.
+
 ## v0.13.0
 
 ### `logix.TagServer.CheckRead` runs without the database's lock

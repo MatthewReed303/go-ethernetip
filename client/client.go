@@ -36,12 +36,11 @@ type Client struct {
 	opts options
 	log  *logx.Logger
 	rm   ethernetip.RequestMetrics
+	// drops counts and reports the packets the session's reader drops.
+	drops *dropReports
 
 	// turn admits WithMaxPending unconnected requests at a time.
-	turn chan struct{}
-	// connMu serialises Connect, so that two requests reconnecting at once
-	// dial once.
-	connMu sync.Mutex
+	turn   chan struct{}
 	ctxSeq atomic.Uint64
 	serial atomic.Uint32
 
@@ -50,6 +49,29 @@ type Client struct {
 	state   ethernetip.State
 	closed  bool
 	lastErr error
+	// attempt is the connection attempt in progress, if any: Connect is
+	// single-flight, and its other callers wait for it within their own
+	// context.
+	attempt *connectAttempt
+	// queued holds the state changes to report to the state handler, in
+	// the order they happened; announcing is set while a goroutine reports
+	// them (report). Another goroutine's state change is queued, never
+	// reported concurrently or out of order.
+	announcing bool
+	queued     []stateReport
+}
+
+// connectAttempt is a connection attempt; done is closed when it ended,
+// with err.
+type connectAttempt struct {
+	done chan struct{}
+	err  error
+}
+
+// stateReport is a state change to report to the state handler.
+type stateReport struct {
+	state ethernetip.State
+	err   error
 }
 
 // session is one TCP connection with its registered session handle and the
@@ -113,6 +135,7 @@ func New(addr string, opts ...Option) (*Client, error) {
 		turn: make(chan struct{}, o.maxPending),
 	}
 	c.rm, _ = o.metrics.(ethernetip.RequestMetrics)
+	c.drops = newDropReports(c)
 	var b [2]byte
 	_, _ = rand.Read(b[:])
 	c.serial.Store(uint32(binary.LittleEndian.Uint16(b[:])))
@@ -173,11 +196,55 @@ func (c *Client) TLS() *tls.ConnectionState {
 
 func (c *Client) setState(s ethernetip.State, err error) {
 	c.mu.Lock()
-	changed := c.state != s
+	announce := c.state != s && c.queueLocked(stateReport{s, err})
 	c.state = s
 	c.mu.Unlock()
-	if f := c.opts.stateChange; changed && f != nil {
-		c.call("state handler", func() { f(s, err) })
+	if announce {
+		c.announce()
+	}
+}
+
+// queueLocked queues state changes for the state handler; c.mu is held,
+// by the code that makes these changes: the reports are queued in the
+// order of the changes. It reports whether the caller is to report the
+// queue (announce), with no lock held: otherwise the goroutine reporting
+// it reports these changes too, after the ones queued before them.
+func (c *Client) queueLocked(rs ...stateReport) bool {
+	if c.opts.stateChange == nil {
+		return false
+	}
+	c.queued = append(c.queued, rs...)
+	if c.announcing {
+		return false
+	}
+	c.announcing = true
+	return true
+}
+
+// announce reports the queued state changes until the queue is empty. When
+// the state handler ends the goroutine (runtime.Goexit), the rest is
+// reported before it ends.
+func (c *Client) announce() {
+	f := c.opts.stateChange
+	done := false
+	defer func() {
+		if !done {
+			c.announce()
+		}
+	}()
+	for {
+		c.mu.Lock()
+		if len(c.queued) == 0 {
+			c.announcing = false
+			c.queued = nil
+			c.mu.Unlock()
+			done = true
+			return
+		}
+		r := c.queued[0]
+		c.queued = c.queued[1:]
+		c.mu.Unlock()
+		c.call("state handler", func() { f(r.state, r.err) })
 	}
 }
 
@@ -188,44 +255,95 @@ func (c *Client) call(name string, f func()) { callback.Do(c.log, name, f) }
 // Connect dials the target and registers a session. It does nothing when
 // the client is connected. It fails with an error that matches
 // ErrConnectFailed and wraps the cause.
+//
+// Connect is single-flight: while one attempt is in progress, other calls
+// wait for it, each within its own context bounded by WithTimeout, and
+// return its result. No lock is held while the attempt calls the
+// application's code (the Dialer, TLS callbacks, metrics, security events,
+// the logger), and the state handler is called after the attempt ended, on
+// the goroutine that made it: StateConnecting, then StateConnected or
+// StateDisconnected. The session's reader runs before StateConnected is
+// reported, so the state handler may send requests; a session lost at once
+// is reported after StateConnected.
 func (c *Client) Connect(ctx context.Context) error {
-	c.connMu.Lock()
-	defer c.connMu.Unlock()
-	c.mu.Lock()
-	if c.closed {
+	wctx, cancel := c.deadline(ctx)
+	defer cancel()
+	for {
+		c.mu.Lock()
+		if c.closed {
+			c.mu.Unlock()
+			return ethernetip.ErrClosed
+		}
+		if c.sess != nil {
+			c.mu.Unlock()
+			return nil
+		}
+		a := c.attempt
+		if a == nil {
+			break
+		}
 		c.mu.Unlock()
-		return ethernetip.ErrClosed
+		select {
+		case <-a.done:
+			if a.err != nil {
+				return a.err
+			}
+		case <-wctx.Done():
+			return fmt.Errorf("%w: %w", ethernetip.ErrConnectFailed, wctx.Err())
+		}
 	}
-	if c.sess != nil {
-		c.mu.Unlock()
-		return nil
-	}
-	c.mu.Unlock()
 	if e := c.commandRefused(encap.CommandRegisterSession); e != nil {
+		c.mu.Unlock()
 		// Nothing is dialed: the state stays.
 		return fmt.Errorf("%w: %w", ethernetip.ErrConnectFailed, c.refuse(e, 0, 0))
 	}
-	c.setState(ethernetip.StateConnecting, nil)
+	a := &connectAttempt{done: make(chan struct{})}
+	c.attempt = a
+	c.state = ethernetip.StateConnecting
+	c.mu.Unlock()
+	return c.connect(ctx, a)
+}
+
+// connect makes the attempt a, which Connect registered.
+func (c *Client) connect(ctx context.Context, a *connectAttempt) error {
 	s, err := c.dial(ctx)
+	c.mu.Lock()
+	c.attempt = nil
+	reports := []stateReport{{ethernetip.StateConnecting, nil}}
+	switch {
+	case c.closed:
+		// Close ran meanwhile and left the report to the attempt.
+		if err == nil {
+			err = ethernetip.ErrClosed
+		}
+		c.state = ethernetip.StateDisconnected
+		reports = append(reports, stateReport{ethernetip.StateDisconnected, nil})
+	case err != nil:
+		c.state = ethernetip.StateDisconnected
+		reports = append(reports, stateReport{ethernetip.StateDisconnected, err})
+	default:
+		c.sess, c.lastErr = s, nil
+		c.state = ethernetip.StateConnected
+		reports = append(reports, stateReport{ethernetip.StateConnected, nil})
+	}
+	// Queued with the change, before the reader starts: a loss it sees at
+	// once is reported after them.
+	announce := c.queueLocked(reports...)
+	a.err = err
+	close(a.done)
+	c.mu.Unlock()
+	if announce {
+		// Reported last, also when application code called meanwhile ends
+		// the goroutine (runtime.Goexit).
+		defer c.announce()
+	}
 	if err != nil {
-		c.setState(ethernetip.StateDisconnected, err)
+		if s != nil {
+			s.close(ethernetip.ErrClosed)
+		}
 		return err
 	}
-	c.mu.Lock()
-	if c.closed {
-		c.mu.Unlock()
-		s.close(ethernetip.ErrClosed)
-		return ethernetip.ErrClosed
-	}
-	c.sess = s
-	c.lastErr = nil
-	c.mu.Unlock()
-	// The reader starts after the state is reported, so that a session
-	// lost at once is reported after it was connected; and also when the
-	// state handler ends this goroutine (runtime.Goexit), so that the
-	// session is never left without its reader.
-	defer func() { go c.readLoop(s) }()
-	c.setState(ethernetip.StateConnected, nil)
+	go c.readLoop(s)
 	c.log.Info("session registered", "session", s.handle)
 	return nil
 }
@@ -355,6 +473,12 @@ func (c *Client) Close() error {
 	c.closed = true
 	s := c.sess
 	c.sess = nil
+	// A connection attempt in progress reports its states when it ends,
+	// StateDisconnected last.
+	connecting := c.attempt != nil
+	if connecting {
+		c.state = ethernetip.StateDisconnected
+	}
 	c.mu.Unlock()
 	var refused *RefusedError
 	if s != nil {
@@ -367,7 +491,10 @@ func (c *Client) Close() error {
 			<-s.done
 		}
 	}
-	c.setState(ethernetip.StateDisconnected, nil)
+	c.drops.lane.Close()
+	if !connecting {
+		c.setState(ethernetip.StateDisconnected, nil)
+	}
 	if refused != nil {
 		// Reported last: the client is closed whatever the application's
 		// code does.
@@ -427,7 +554,7 @@ func (c *Client) readLoop(s *session) {
 		c.onReceived(s.remote, pkt)
 		if pkt.Session != s.handle && pkt.Command != encap.CommandListIdentity &&
 			pkt.Command != encap.CommandListServices && pkt.Command != encap.CommandListInterfaces {
-			c.log.Warn("packet of another session dropped", "command", pkt.Command, "session", pkt.Session)
+			c.drops.add(dropForeignSession, s.remote, nil)
 			continue
 		}
 		switch pkt.Command {
@@ -470,9 +597,9 @@ func (c *Client) endSession(s *session, err error) {
 }
 
 // detach removes the lost session s from the client. The state changes with
-// the session, so that a client never reports Connected without one. It
-// returns whether the state changed: the caller reports it (report) once it
-// released the session.
+// the session, so that a client never reports Connected without one, and
+// its report is queued with the change. It returns whether the caller is
+// to report the queue (announce) once it released the session.
 func (c *Client) detach(s *session, err error) bool {
 	c.mu.Lock()
 	if c.sess != s {
@@ -481,18 +608,11 @@ func (c *Client) detach(s *session, err error) bool {
 	}
 	c.sess = nil
 	c.lastErr = err
-	changed := c.state != ethernetip.StateDisconnected
+	announce := c.state != ethernetip.StateDisconnected && c.queueLocked(stateReport{ethernetip.StateDisconnected, err})
 	c.state = ethernetip.StateDisconnected
 	c.mu.Unlock()
 	c.log.Warn("session lost", "error", err)
-	return changed
-}
-
-// reportLost reports the state change of a session lost with err.
-func (c *Client) reportLost(err error) {
-	if f := c.opts.stateChange; f != nil {
-		c.call("state handler", func() { f(ethernetip.StateDisconnected, err) })
-	}
+	return announce
 }
 
 // dispatch delivers a reply to the request with its sender context.
@@ -503,7 +623,7 @@ func (s *session) dispatch(pkt encap.Packet) {
 	delete(s.pending, id)
 	s.mu.Unlock()
 	if ch == nil {
-		s.c.log.Debug("reply without a pending request dropped", "command", pkt.Command)
+		s.c.drops.add(dropUnmatched, s.remote, nil)
 		return
 	}
 	pkt.Data = append([]byte(nil), pkt.Data...)
@@ -523,7 +643,7 @@ func (s *session) close(err error) {
 	// The state handler runs last: application code that ends the
 	// goroutine there (runtime.Goexit) leaves the session released.
 	if s.c.detach(s, err) {
-		defer s.c.reportLost(err)
+		defer s.c.announce()
 	}
 	s.mu.Lock()
 	if s.err != nil {
