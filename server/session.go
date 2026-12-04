@@ -20,7 +20,6 @@ import (
 	ethernetip "github.com/otfabric/go-ethernetip"
 	"github.com/otfabric/go-ethernetip/cip"
 	"github.com/otfabric/go-ethernetip/encap"
-	"github.com/otfabric/go-ethernetip/internal/callback"
 	"github.com/otfabric/go-ethernetip/internal/goid"
 )
 
@@ -111,10 +110,7 @@ func (s *Server) serveConn(c net.Conn) {
 		closed := s.closed
 		s.mu.Unlock()
 		if !closed {
-			s.log.Warn("too many TCP connections: connection closed", "remote", ss.remote.String(), "limit", s.maxTCPConns())
-			p := Peer{Remote: ss.remote}
-			s.observe(SecurityEvent{Kind: EventLimit, Peer: p, Limit: LimitTCPConnections, Err: ethernetip.ErrBusy})
-			s.observe(SecurityEvent{Kind: EventConnectionRefused, Peer: p, Limit: LimitTCPConnections, Err: ethernetip.ErrBusy})
+			s.refuseOverLimit(ss)
 		}
 		return
 	}
@@ -151,6 +147,50 @@ func (s *Server) serveConn(c net.Conn) {
 	s.log.Debug("connection accepted", "remote", ss.remote.String())
 	served = true
 	ss.run()
+}
+
+// refuseOverLimit refuses ss, a TCP connection over LimitTCPConnections,
+// and reports the connections refused so far (s.limitRefused). At most
+// one goroutine reports at a time; those refused meanwhile only raise the
+// count, which its next report carries. The goroutine is no longer in s.wg (Close does
+// not wait for it) but holds s.limitReporting until it returns. Nothing is
+// reported once the server is closing.
+func (s *Server) refuseOverLimit(ss *session) {
+	// Counted, closed and out of s.wg before it is reported: what reports
+	// it is bounded on its own.
+	s.limitRemote.Store(&ss.remote)
+	s.limitRefused.Add(1)
+	ss.close()
+	ss.counted = false
+	s.wg.Done()
+	for s.limitReporting.CompareAndSwap(false, true) {
+		s.reportLimit()
+		if s.limitRefused.Load() == 0 || s.ctx.Err() != nil {
+			return
+		}
+	}
+}
+
+// reportLimit reports the refusals counted so far, as one log line and one
+// EventLimit and EventConnectionRefused carrying their number, and
+// releases s.limitReporting, also when application code ends the goroutine
+// (runtime.Goexit).
+func (s *Server) reportLimit() {
+	defer s.limitReporting.Store(false)
+	if n := s.limitRefused.Swap(0); n > 0 && s.ctx.Err() == nil {
+		s.observeLimit(n)
+	}
+}
+
+// observeLimit reports n refusals at LimitTCPConnections.
+func (s *Server) observeLimit(n uint64) {
+	p := Peer{Remote: *s.limitRemote.Load()}
+	s.log.Warn("too many TCP connections: connections closed", "remote", p.Remote.String(), "count", n, "limit", s.maxTCPConns())
+	for _, kind := range []SecurityEventKind{EventLimit, EventConnectionRefused} {
+		if s.ctx.Err() == nil {
+			s.observe(SecurityEvent{Kind: kind, Peer: p, Limit: LimitTCPConnections, Count: n, Err: ethernetip.ErrBusy})
+		}
+	}
 }
 
 // run serves the session on the calling goroutine, which counts in s.wg
@@ -615,26 +655,20 @@ func listServices() []byte {
 	return out
 }
 
-// serveUDP serves the UDP explicit socket. When application code (the
-// Authorizer, the security events) ends its goroutine with runtime.Goexit,
-// the datagram in hand is not answered and a new goroutine serves the
-// socket.
+// serveUDP serves the UDP explicit socket. It runs no application code:
+// its security events go to s.udpEvents, which never blocks, and each
+// Authorizer decision runs on a goroutine of its own (decideDiscovery), at
+// most maxUDPDecisions at a time; a request that finds them all in
+// progress is not answered, and is reported as LimitDiscoveryDecisions.
+// A slow decision or event consumer therefore delays no other peer's
+// discovery.
 func (s *Server) serveUDP(c *net.UDPConn) {
-	// Deferred first, run last: the goroutine that takes over is counted
-	// before this one is not.
 	defer s.wg.Done()
-	returned := false
-	defer callback.Resume(&returned, func() {
-		s.observe(SecurityEvent{Kind: EventCallbackExited, Err: ethernetip.ErrCallbackExited})
-		s.wg.Add(1)
-		go s.serveUDP(c)
-	})
 	buf := make([]byte, 1500)
 	for {
 		n, from, err := c.ReadFromUDPAddrPort(buf)
 		if err != nil {
 			if s.ctx.Err() != nil || errors.Is(err, net.ErrClosed) {
-				returned = true
 				return
 			}
 			continue
@@ -644,47 +678,82 @@ func (s *Server) serveUDP(c *net.UDPConn) {
 			if err == nil {
 				err = errOptions
 			}
-			s.observe(SecurityEvent{Kind: EventMalformed, Peer: Peer{Remote: net.UDPAddrFromAddrPort(from)}, Command: pkt.Command, Err: err})
+			s.udpEvents.push(SecurityEvent{Kind: EventMalformed, Peer: Peer{Remote: net.UDPAddrFromAddrPort(from)}, Command: pkt.Command, Err: err})
 			continue
 		}
 		switch pkt.Command {
 		case encap.CommandListIdentity, encap.CommandListServices, encap.CommandListInterfaces:
 		default:
-			s.observe(SecurityEvent{Kind: EventMalformed, Peer: Peer{Remote: net.UDPAddrFromAddrPort(from)}, Command: pkt.Command, Err: errCommand})
+			s.udpEvents.push(SecurityEvent{Kind: EventMalformed, Peer: Peer{Remote: net.UDPAddrFromAddrPort(from)}, Command: pkt.Command, Err: errCommand})
 			continue
 		}
-		if s.opts.authorizer != nil {
-			op := Operation{Kind: OpDiscovery, Peer: Peer{Remote: net.UDPAddrFromAddrPort(from)}, Command: pkt.Command}
-			if s.authorize(s.ctx, &op) != nil {
-				continue
-			}
-		}
-		var data []byte
-		if pkt.Command == encap.CommandListIdentity {
-			data = s.listIdentity(replyAddr(c, from))
-		} else {
-			data = s.discovery(pkt.Command, nil)
-		}
-		h := pkt.Header
-		h.Status, h.Session = encap.StatusSuccess, 0
-		out, err := encap.Packet{Header: h, Data: data}.Encode()
-		if err != nil {
+		if s.opts.authorizer == nil {
+			s.answerDiscovery(c, pkt.Header, from)
 			continue
 		}
-		delay := s.discoveryDelay(pkt)
-		if delay == 0 {
-			_, _ = c.WriteToUDPAddrPort(out, from)
+		if s.udpDecisions.Add(1) > maxUDPDecisions {
+			s.udpDecisions.Add(-1)
+			s.udpEvents.push(SecurityEvent{Kind: EventLimit, Peer: Peer{Remote: net.UDPAddrFromAddrPort(from)}, Command: pkt.Command, Limit: LimitDiscoveryDecisions, Err: ethernetip.ErrBusy})
 			continue
 		}
-		// Delayed replies wait in timers: a flood of requests asking for
-		// a delay is bounded by dropping those beyond maxPendingDiscovery.
-		if s.pendingDiscovery.Add(1) > maxPendingDiscovery {
-			s.pendingDiscovery.Add(-1)
-			s.observe(SecurityEvent{Kind: EventLimit, Peer: Peer{Remote: net.UDPAddrFromAddrPort(from)}, Command: pkt.Command, Limit: LimitPendingDiscovery, Err: ethernetip.ErrBusy})
-			continue
-		}
-		s.scheduleDelayed(delay, c, out, from)
+		go s.decideDiscovery(c, pkt.Header, from)
 	}
+}
+
+// maxUDPDecisions bounds the Authorizer's decisions on UDP discovery
+// requests in progress; requests beyond it are not answered.
+const maxUDPDecisions = 32
+
+// decideDiscovery asks the Authorizer about a UDP discovery request and
+// answers it when allowed, on a goroutine of its own counted in
+// s.udpDecisions (not in s.wg: Close does not wait for a decision, and a
+// decision that returns after Close answers nothing).
+func (s *Server) decideDiscovery(c *net.UDPConn, h encap.Header, from netip.AddrPort) {
+	returned := false
+	defer func() {
+		s.udpDecisions.Add(-1)
+		if !returned {
+			s.udpEvents.push(SecurityEvent{Kind: EventCallbackExited, Peer: Peer{Remote: net.UDPAddrFromAddrPort(from)}, Command: h.Command, Err: ethernetip.ErrCallbackExited})
+		}
+	}()
+	op := Operation{Kind: OpDiscovery, Peer: Peer{Remote: net.UDPAddrFromAddrPort(from)}, Command: h.Command}
+	if s.authorize(s.ctx, &op) == nil {
+		s.answerDiscovery(c, h, from)
+	}
+	returned = true
+}
+
+// answerDiscovery answers the UDP discovery request with header h from
+// from, at once or after its delay.
+func (s *Server) answerDiscovery(c *net.UDPConn, h encap.Header, from netip.AddrPort) {
+	var data []byte
+	if h.Command == encap.CommandListIdentity {
+		data = s.listIdentity(replyAddr(c, from))
+	} else {
+		data = s.discovery(h.Command, nil)
+	}
+	h.Status, h.Session = encap.StatusSuccess, 0
+	if out, err := (encap.Packet{Header: h, Data: data}).Encode(); err == nil {
+		s.sendDiscovery(c, h, out, from)
+	}
+}
+
+// sendDiscovery sends the encoded discovery reply out, at once or after
+// the delay its request asks for.
+func (s *Server) sendDiscovery(c *net.UDPConn, h encap.Header, out []byte, from netip.AddrPort) {
+	delay := s.discoveryDelay(encap.Packet{Header: h})
+	if delay == 0 {
+		_, _ = c.WriteToUDPAddrPort(out, from)
+		return
+	}
+	// Delayed replies wait in timers: a flood of requests asking for a
+	// delay is bounded by dropping those beyond maxPendingDiscovery.
+	if s.pendingDiscovery.Add(1) > maxPendingDiscovery {
+		s.pendingDiscovery.Add(-1)
+		s.udpEvents.push(SecurityEvent{Kind: EventLimit, Peer: Peer{Remote: net.UDPAddrFromAddrPort(from)}, Command: h.Command, Limit: LimitPendingDiscovery, Err: ethernetip.ErrBusy})
+		return
+	}
+	s.scheduleDelayed(delay, c, out, from)
 }
 
 // scheduleDelayed sends a discovery reply after delay. The timer counts in
