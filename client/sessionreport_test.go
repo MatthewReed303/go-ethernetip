@@ -25,7 +25,7 @@ import (
 func TestBlockedPacketHookKeepsReplies(t *testing.T) {
 	_, addr := startServer(t)
 	m := &receivedHook{}
-	c := dialT(t, addr, WithMetrics(m), WithTimeout(time.Second))
+	c := dialT(t, addr, WithMetrics(m), WithTimeout(time.Second), WithCloseTimeout(time.Second))
 	entered, release := make(chan struct{}), make(chan struct{})
 	defer close(release)
 	m.f = func() { close(entered); <-release }
@@ -258,5 +258,75 @@ func TestWithCloseTimeout(t *testing.T) {
 	}
 	if n := c.Abandoned(); n != 1 {
 		t.Fatalf("Abandoned = %d, want 1", n)
+	}
+}
+
+// TestShutdownAbandonsPacketReport (C11): past its bound, Shutdown stops
+// waiting for OnPacketReceived, counts it (Abandoned), and reports no
+// packet after it.
+func TestShutdownAbandonsPacketReport(t *testing.T) {
+	srv, addr := startServer(t)
+	m := &countingReceived{entered: make(chan struct{}), release: make(chan struct{})}
+	c := dialT(t, addr, WithMetrics(m))
+	for i := range 3 {
+		if _, err := c.Identity(ctxT(t)); err != nil {
+			close(m.release)
+			t.Fatalf("request %d: %v", i, err)
+		}
+	}
+	<-m.entered
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	err := c.Shutdown(ctx)
+	if !errors.Is(err, ethernetip.ErrClosed) || !errors.Is(err, context.DeadlineExceeded) {
+		close(m.release)
+		t.Fatalf("Shutdown = %v, want ErrClosed and DeadlineExceeded", err)
+	}
+	if n := c.Abandoned(); n != 1 {
+		close(m.release)
+		t.Fatalf("Abandoned = %d, want 1", n)
+	}
+	_ = srv.Close()
+	testenv.Abandoned(t, "client.(*countingReceived).OnPacketReceived")
+	calls := m.calls.Load()
+	close(m.release)
+	testenv.NoGoroutine(t, "latest.(*Lane)")
+	if n := m.calls.Load(); n != calls {
+		t.Fatalf("OnPacketReceived called %d times after Shutdown returned", n-calls)
+	}
+	// The RegisterSession reply and the 3 replies: reported or counted.
+	if got := uint64(m.calls.Load()) + c.Drops().ReportsDropped; got != 4 {
+		t.Fatalf("%d reported + %d dropped, want 4", m.calls.Load(), c.Drops().ReportsDropped)
+	}
+}
+
+// reportCounter counts the calls of the hooks the client's report lanes
+// make.
+type reportCounter struct {
+	ethernetip.NopMetrics
+	calls atomic.Int64
+}
+
+func (m *reportCounter) OnDecodeError(net.Addr, error)                 { m.calls.Add(1) }
+func (m *reportCounter) OnPacketReceived(net.Addr, encap.Command, int) { m.calls.Add(1) }
+
+// TestNoReportAfterClose (C11): a report whose delivery starts after Close
+// stopped the reports runs no application code.
+func TestNoReportAfterClose(t *testing.T) {
+	m := &reportCounter{}
+	c, err := New("127.0.0.1", WithMetrics(m))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Close(); err != nil {
+		t.Fatal(err)
+	}
+	remote := &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 44818}
+	c.drops.add(dropMalformed, remote, errors.New("malformed"))
+	c.drops.deliver()
+	c.packets.add(remote, encap.CommandSendRRData, 40)
+	c.packets.deliver()
+	if n := m.calls.Load(); n != 0 {
+		t.Fatalf("%d hook calls after Close", n)
 	}
 }
