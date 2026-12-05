@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -57,6 +58,33 @@ func (l *recLogger) failed(name string) int {
 		}
 	}
 	return n
+}
+
+// waitFailed waits until n entries of failed(name) are written, the server
+// writing them on its logging goroutine, and returns the number written
+// then.
+func (l *recLogger) waitFailed(t testing.TB, name string, n int) int {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for l.failed(name) < n && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	return l.failed(name)
+}
+
+// waitLine waits until an entry containing sub is written, and reports
+// whether one was.
+func (l *recLogger) waitLine(sub string) bool {
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		l.mu.Lock()
+		found := slices.ContainsFunc(l.lines, func(e string) bool { return strings.Contains(e, sub) })
+		l.mu.Unlock()
+		if found || time.Now().After(deadline) {
+			return found
+		}
+		time.Sleep(time.Millisecond)
+	}
 }
 
 // stoppingObject is an application Object whose ServeCIP does not return
@@ -113,7 +141,7 @@ func TestHandlerDoesNotReturnNormally(t *testing.T) {
 			if r := p.do(tc.req); r.Status != cip.StatusDeviceStateConflict || r.Service != tc.req.Service {
 				t.Errorf("answer %s for service %v, want 0x10 for %v", r.Status, r.Service, tc.req.Service)
 			}
-			if n := log.failed(tc.site); n != 1 {
+			if n := log.waitFailed(t, tc.site, 1); n != 1 {
 				t.Errorf("%d Error entries for %s, want 1", n, tc.site)
 			}
 			// The session goes on.
@@ -134,7 +162,7 @@ func TestResetHandlerDoesNotReturnNormally(t *testing.T) {
 	if r := p.do(cip.Request{Service: cip.ServiceReset, Path: cip.ObjectPath(cip.ClassIdentity, 1)}); r.Status != cip.StatusDeviceStateConflict {
 		t.Errorf("Reset: %s, want 0x10", r.Status)
 	}
-	if n := log.failed("Object.ServeCIP"); n != 1 {
+	if n := log.waitFailed(t, "Object.ServeCIP", 1); n != 1 {
 		t.Errorf("%d Error entries, want 1", n)
 	}
 	if r := p.get(cip.ClassIdentity, 1, 1); !r.OK() {
@@ -174,7 +202,7 @@ func TestMultipleServiceHandlerDoesNotReturnNormally(t *testing.T) {
 	if err1 != nil || err2 != nil || first.Status != cip.StatusDeviceStateConflict || !second.OK() {
 		t.Errorf("replies %s (%v), %s (%v); want 0x10 and success", first.Status, err1, second.Status, err2)
 	}
-	if n := log.failed("Object.ServeCIP"); n != 1 {
+	if n := log.waitFailed(t, "Object.ServeCIP", 1); n != 1 {
 		t.Errorf("%d Error entries, want 1", n)
 	}
 }
@@ -196,7 +224,7 @@ func TestConfigurationOnWriteDoesNotReturnNormally(t *testing.T) {
 	if r, _ := p.open(fo, sock.sockaddrTO()); r.Status != cip.StatusDeviceStateConflict {
 		t.Fatalf("Forward_Open: %s %x, want 0x10", r.Status, r.Extended)
 	}
-	if n := log.failed("Assembly.OnWrite"); n != 1 {
+	if n := log.waitFailed(t, "Assembly.OnWrite", 1); n != 1 {
 		t.Errorf("%d Error entries, want 1", n)
 	}
 	if n := len(s.Connections()); n != 0 {
@@ -246,7 +274,7 @@ func TestIOOnWriteDoesNotReturnNormally(t *testing.T) {
 			t.Fatalf("OnWrite not called for datagram %d", want)
 		}
 	}
-	if n := log.failed("Assembly.OnWrite"); n != 1 {
+	if n := log.waitFailed(t, "Assembly.OnWrite", 1); n != 1 {
 		t.Errorf("%d Error entries, want 1", n)
 	}
 	if n := len(s.Connections()); n != 1 {
@@ -333,14 +361,18 @@ func TestMetricsDoNotReturnNormally(t *testing.T) {
 	// The originator ends the session.
 	_ = p.c.Close()
 	waitFor(t, "the end of the session", func() bool { return s.Sessions() == 0 })
-	// OnDisconnect is the session goroutine's last call, logged before the
-	// goroutine ends: every hook of the session has been called and logged
-	// once it has ended.
 	testenv.NoGoroutine(t, "server.(*Server).serveConn")
 	// IOMetrics.OnIOSent and OnIOReceived are reported off the cyclic
 	// goroutines, by the endpoint: wait for them.
 	for _, name := range []string{"IOMetrics.OnIOSent", "IOMetrics.OnIOReceived"} {
 		waitFor(t, name+" reported and logged", func() bool { return m.called(name) > 0 && log.failed(name) == m.called(name) })
+	}
+	// OnDisconnect is made on the report lane after the session ended, and
+	// the server writes its entries on its logging goroutine: Close makes
+	// the reports still queued and then writes the entries made before it,
+	// within its bound.
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
 	}
 	for _, name := range []string{
 		"Metrics.OnConnect", "Metrics.OnPacketReceived", "Metrics.OnPacketSent", "Metrics.OnDecodeError",
