@@ -144,9 +144,11 @@ func (a *Assembly) SetData(data []byte) error {
 // delivery replaces it: that write is not delivered and is counted
 // (Superseded). A slow OnWrite therefore delays no I/O connection and no
 // connection timeout; it only sees fewer writes. Server.Close and
-// Server.Shutdown wait for an I/O OnWrite in progress within their bound;
-// past it they count it (Server.Abandoned), and nothing more is delivered
-// once it returns.
+// Server.Shutdown still deliver the I/O write that waits when they are
+// called, after the OnWrite call in progress, and wait for both within
+// their bound; past it they count the call in progress (Server.Abandoned),
+// nothing more is delivered once it returns, and a write that is then not
+// delivered is counted (Discarded).
 //
 // When it does not return normally, the failure is logged with its stack:
 // the data stays written, a Set_Attribute_Single is answered with general
@@ -164,6 +166,11 @@ func (a *Assembly) OnWrite(f func(data []byte, run bool)) {
 // because later data replaced them before they were delivered.
 func (a *Assembly) Superseded() uint64 { return a.lane.Superseded() }
 
+// Discarded returns the number of I/O writes OnWrite was not called for
+// because the server closed first: a write still waiting when Close or
+// Shutdown reached its bound, or one stored after them.
+func (a *Assembly) Discarded() uint64 { return a.lane.Discarded() }
+
 // writeIO stores data the I/O connection c consumed and signals the
 // delivery to OnWrite; on the I/O endpoint's receiving goroutine, which it
 // never blocks. Data of a connection that no longer owns the assembly (it
@@ -176,11 +183,12 @@ func (a *Assembly) writeIO(c *ioConn, data []byte, run bool) {
 	}
 	copy(a.data, data)
 	a.run = run
-	deliver := a.onWrite != nil
-	a.mu.Unlock()
-	if deliver {
+	if a.onWrite != nil {
+		// Under a.mu, with the data: a Close after this delivers it or
+		// counts it.
 		a.lane.Signal()
 	}
+	a.mu.Unlock()
 }
 
 // deliverIO calls OnWrite with the latest I/O write; on the lane's

@@ -74,6 +74,11 @@ At this version (pinned by `TestTLSDeploymentModes` in `e2e/tls_test.go`):
   exchanges the connection's I/O on its own UDP endpoint in clear.
   `client.Discover` and `client.ListIdentity` (UDP) are plain and are not
   affected by `WithTLS`.
+- **Random source.** Both `WithTLS` refuse a `tls.Config` with a `Rand`
+  (`ErrInvalidOption`), and a server configuration from
+  `GetConfigForClient` with a `Rand` fails its handshake: crypto/tls reads
+  `Rand` after the handshake on the library's goroutines, where no bound
+  applies. crypto/tls then uses crypto/rand.
 
 ODVA's public list of mandatory changes (PUB00317 R23 rev3, Volume 8
 edition 1.20; [docs/STANDARDS.md](docs/STANDARDS.md#cip-security))
@@ -266,8 +271,9 @@ code that ended a server goroutine. Each names its stage (a decision is not
 the answer sent) and carries keys (`Peer.Conn`, `Packet`, the connection
 triad) that join it to the decisions and requests of the same connection. f
 cannot change what the server does. It runs on a goroutine of the server
-(the connection's, or the server's report lane for the end of a
-connection, at most 64 waiting, those beyond dropped and counted) or on
+(the connection's, or the server's lane of connection-end events, at
+most 64 waiting, those beyond dropped and counted in `DroppedEvents`; a
+metrics hook that blocks does not hold it) or on
 the caller of `Disconnect` and `CloseConnection`; `Close` waits for a
 call in progress within its bound and counts it past it (`Abandoned`).
 Unset, the events cost nothing (allocation tests pin it). See

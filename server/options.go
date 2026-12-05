@@ -4,6 +4,7 @@ package server
 
 import (
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"math"
 	"net"
@@ -141,9 +142,11 @@ func WithLogger(l ethernetip.Logger) Option {
 // events too. OnDisconnect of a TCP connection that ended while the server
 // serves, and ServerMetrics.OnConnectionClosed of a CIP connection that
 // timed out, ended with its TCP connection or that Close or Shutdown
-// ended, are called on the server's report lane, after the connection's
-// security event, as WithSecurityEvents describes; at most 64 such reports
-// wait, and those beyond are dropped and counted (Server.DroppedReports).
+// ended, are called on the server's report lane, one call at a time; at
+// most 64 such reports wait, and those beyond are dropped and counted
+// (Server.DroppedReports). The security events of those connections have a
+// lane of their own (see WithSecurityEvents): a hook that blocks holds
+// none of them.
 // The other hooks are called on the goroutine of the TCP connection they
 // concern. Close and Shutdown wait for a hook in progress within their
 // bound and count it as abandoned past it (Server.Abandoned).
@@ -157,20 +160,56 @@ func WithMetrics(m ethernetip.Metrics) Option {
 // opens the I/O endpoint, the Class 0/1 connections a Forward_Open over
 // TLS opens run on it unprotected (refuse them with [WithAuthorizer] for
 // secure-only operation), and another server of the application's may
-// serve plain EtherNet/IP. The configuration is used as given; require
-// client certificates with ClientAuth, and the peer's verified
+// serve plain EtherNet/IP. WithTLS uses a copy of the configuration, taken
+// when the option is applied: a later change to cfg does not reach the
+// server. Require client certificates with ClientAuth, and the peer's verified
 // certificate is in Peer.TLS ([Peer.Verified]). Listen opens no UDP socket
 // on the TLS port (its UDP side is EtherNet/IP over DTLS, not
 // implemented). A handshake that has not ended after 10 seconds fails.
+//
+// The application's TLS callbacks run during the handshake, which the
+// server accounts as application code (see Server.Shutdown). A random
+// source of the application's (tls.Config.Rand) would also run after it:
+// crypto/tls reads it for records it writes (with some cipher suites) and
+// for the close_notify of a connection's Close, on the server's goroutines
+// and on Shutdown's caller. WithTLS therefore refuses a configuration with
+// a Rand (ErrInvalidOption); crypto/tls then uses crypto/rand. When
+// GetConfigForClient is set, the configuration it returns is copied as
+// well, and one with a Rand fails the handshake (EventHandshakeFailed).
 func WithTLS(cfg *tls.Config) Option {
 	return func(o *options) error {
 		if cfg == nil {
 			return invalidOption("nil TLS configuration")
 		}
+		// A copy: a change the application makes to cfg later does not
+		// reach the server.
+		cfg = cfg.Clone()
+		if cfg.Rand != nil {
+			return invalidOption("TLS configuration with a Rand")
+		}
+		if get := cfg.GetConfigForClient; get != nil {
+			cfg.GetConfigForClient = func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
+				c, err := get(hello)
+				if err != nil || c == nil {
+					return c, err
+				}
+				// A copy too, checked: crypto/tls gets a configuration the
+				// application cannot change during the connection.
+				c = c.Clone()
+				if c.Rand != nil {
+					return nil, errTLSRand
+				}
+				return c, nil
+			}
+		}
 		o.tls = cfg
 		return nil
 	}
 }
+
+// errTLSRand fails a handshake whose configuration, returned by the
+// application's GetConfigForClient, has a Rand (see WithTLS).
+var errTLSRand = errors.New("server: the TLS configuration of GetConfigForClient has a Rand")
 
 // WithMaxSessions limits the registered sessions; RegisterSession beyond
 // it is refused with insufficient memory. Default 64. It bounds the TCP
