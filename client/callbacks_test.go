@@ -162,8 +162,11 @@ func TestMetricsDoNotReturnNormally(t *testing.T) {
 	if v, err := cn.GetAttributeSingle(ctx, cip.ClassIdentity, 1, 1); err != nil || !bytes.Equal(v, []byte{7, 0}) {
 		t.Fatalf("GetAttributeSingle = %x, %v", v, err)
 	}
-	// The malformed SendUnitData is reported off the reader.
-	eventually(t, 5*time.Second, "OnDecodeError called", func() bool { return m.called("Metrics.OnDecodeError") == 1 })
+	// The malformed SendUnitData is reported off the reader; the hook counts
+	// its call before the failure is logged.
+	eventually(t, 5*time.Second, "OnDecodeError called and logged", func() bool {
+		return m.called("Metrics.OnDecodeError") == 1 && log.failed("Metrics.OnDecodeError") == 1
+	})
 	if err := cn.Close(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -178,6 +181,10 @@ func TestMetricsDoNotReturnNormally(t *testing.T) {
 	c2 := dialT(t, bad.addr(), WithMetrics(m), WithLogger(log))
 	if _, err := c2.GetAttributeList(ctx, cip.ClassIdentity, 1, []uint16{1}, []int{2}); !errors.Is(err, ethernetip.ErrProtocol) {
 		t.Fatalf("malformed list reply = %v, want ErrProtocol", err)
+	}
+	// Close waits for the reports of the packets read (OnPacketReceived).
+	if err := c2.Close(); err != nil {
+		t.Fatal(err)
 	}
 
 	for _, name := range []string{

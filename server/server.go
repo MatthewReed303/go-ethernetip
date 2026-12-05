@@ -87,7 +87,10 @@ type Server struct {
 	udpDecisions atomic.Int32
 	udpPlaces    udpDecisionPlaces
 	udpEvents    *eventLane
-	udpRefused   *udpRefusals
+	// reports reports the connections that end by timeout, off the
+	// goroutines that detect it (reportLane).
+	reports    *reportLane
+	udpRefused *udpRefusals
 	// delayed are the timers of the delayed UDP replies, by a sequence
 	// number; under mu. Close stops them.
 	delayed    map[uint64]delayedReply
@@ -120,6 +123,7 @@ func New(opts ...Option) (*Server, error) {
 	}
 	s.sm, _ = o.metrics.(ethernetip.ServerMetrics)
 	s.udpEvents = &eventLane{s: s, wake: make(chan struct{}, 1)}
+	s.reports = newReportLane(s)
 	s.udpRefused = newUDPRefusals(s)
 	s.identity = newIdentityObject(s)
 	s.assemblies = newAssemblyObject(s)
@@ -386,12 +390,15 @@ func (s *Server) Close() error {
 // Shutdown called on a session goroutine, from a handler, does not wait for
 // that goroutine, which ends when the handler returns. Nor does it wait for
 // the Authorizer's decisions on UDP discovery requests, for the security
-// events of the UDP socket, for the report of a Class 3 connection's
-// timeout (security events, ServerMetrics, logging) or for a report of
-// LimitTCPConnections in progress: they are counted until they return,
-// what they decide is not answered, and no such report starts once
-// Shutdown returned. Shutdown and Close are idempotent: a second call
-// returns nil at once.
+// events of the UDP socket or for a report of LimitTCPConnections in
+// progress: they are counted until they return, what they decide is not
+// answered, and no such report starts once Shutdown returned. The reports
+// of the connections Shutdown ends, and of those that timed out before
+// (security events, ServerMetrics, logging), are made on a goroutine of
+// the server's own, never on Shutdown's caller, until ctx ends; those
+// still waiting then are dropped and counted (DroppedReports), and one in
+// progress is counted until it returns. Shutdown and Close are
+// idempotent: a second call returns nil at once.
 func (s *Server) Shutdown(ctx context.Context) error {
 	caller := goid.ID()
 	s.mu.Lock()
@@ -401,6 +408,7 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	}
 	s.closed = true
 	s.cancel()
+	s.cm.shutdown.Store(true)
 	l, udp, ep, ownIO := s.tcp, s.udp, s.io, s.ownIO
 	// Every TCP connection, not only the registered ones: one that never
 	// registers would otherwise hold Close until its inactivity timeout.
@@ -453,6 +461,10 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	// progress.
 	s.udpEvents.close()
 	s.udpRefused.lane.Close()
+	// The reports of connections that timed out before: what the lane holds
+	// is reported within the bound, the rest is dropped and counted.
+	s.reports.drain(ctx)
+	s.reports.close()
 	if n := uint64(s.wg.Wait(ctx)) + epN; n > 0 {
 		s.log.Warn("shutdown abandoned application code", "goroutines", n)
 		return fmt.Errorf("%w: %w: %d goroutines abandoned in application code", ethernetip.ErrClosed, context.Cause(ctx), n)

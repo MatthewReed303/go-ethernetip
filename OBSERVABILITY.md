@@ -23,23 +23,34 @@ entry for which the logger panics is dropped and the library goes on.
 Application code that does not return normally (a handler, a callback, a
 metrics hook, the state handler) is logged at Error level with the message
 "application code did not return normally" and the fields `callback` (the
-call site: `OnData`, `Produce`, `OnTimeout`, `OnInput`, `OnState`,
+call site: `OnData`, `OnTimeout`, `OnInput`, `OnState`,
 `Object.ServeCIP`, `SymbolHandler.ServeSymbol`, `Assembly.OnWrite`,
 `state handler`, `Metrics.OnConnect`, `ServerMetrics.OnHandled`,
 `IOMetrics.OnIOSent`, `Authorizer`, `SecurityEvents`, ...), `value` (what it
-ended with: the panic value, or `runtime.Goexit`) and `stack`. The library
-then goes on as the callback's documentation states. A call of
-`runtime.Goexit` ends the library goroutine it was made on: the library
-continues on a new one (a "session reader ended by application code" Warn
-entry on the client), and the work in hand is lost.
+ended with: `runtime.Goexit`, or the panic value rendered by its type
+alone, without calling a `String` or `Error` method of the application's;
+a string, a number, and an error of the runtime, of `errors.New` or of
+`fmt.Errorf` keep their text) and `stack`. The library then goes on as the
+callback's documentation states. A call of `runtime.Goexit` ends the
+library goroutine it was made on: the library continues on a new one, and
+the work in hand is lost.
+
+The I/O endpoint's socket errors (a read that fails, such as an ICMP error
+the system reports on the socket; a datagram not sent) are counted
+(`implicit.EndpointStats.ReceiveErrors`, `SendErrors`) and logged at Debug
+level off the cyclic goroutines, one entry per kind for those since the
+previous entry ("I/O receive errors", "I/O datagrams not sent"), with a
+`count` field and the latest error.
 
 ## Metrics
 
 `WithMetrics(m)` takes an `ethernetip.Metrics`: `OnConnect`, `OnDisconnect`,
 `OnPacketSent`, `OnPacketReceived` (encapsulation command and size) and
 `OnDecodeError`. Embed `ethernetip.NopMetrics` to implement only what you
-need. On a client, `OnPacketReceived` runs on the session's reader, which
-serves every reply of the session: it must count and return. The packets
+need. On a client, `OnPacketReceived` does not run on the session's
+reader: the reader puts each packet in a ring of 1024, and a goroutine of
+the client's calls the hook once per packet, in order; packets that find
+the ring full are counted (`DropStats.ReportsDropped`). The packets
 the reader drops (of another session, malformed SendUnitData, for an
 unknown connection, replies without a pending request) are counted
 (`client.Client.Drops`) and reported off the reader, one call at a time:
@@ -65,7 +76,11 @@ error; drops covered by a report of others are counted in
   reason that occur while a call is in progress or waits are reported by
   one later call, with the address of the latest, and counted in
   `implicit.EndpointStats.DropReportsCoalesced`. `implicit.Endpoint.Stats`
-  and `implicit.Connection.Stats` count every drop.
+  and `implicit.Connection.Stats` count every drop. `OnIOSent` and
+  `OnIOReceived` are called off the cyclic goroutines too, one call per
+  datagram, in order, by a goroutine of the endpoint's: at most 1024
+  datagrams wait for their call, and those beyond are not reported and are
+  counted in `implicit.EndpointStats.IOReportsDropped`.
 
 `OnDisconnect`'s error is nil when the application closed the connection
 and, on the server, when the peer closed it too.
@@ -74,8 +89,8 @@ Callbacks run on the protocol goroutines: they must be safe for concurrent
 use and must not block. Count with `sync/atomic`, or hand values on with a
 send in a `select` that has a `default` case and counts what it drops; a
 plain send on a buffered channel blocks once the channel is full, and with
-it the goroutine that called the hook (for `OnIOSent` and `OnIOReceived`,
-the I/O of every connection of the endpoint). A metrics hook that does not
+it the goroutine that called the hook (for `IOMetrics`, only the calls of
+`IOMetrics` after it). A metrics hook that does not
 return normally is logged as above; what the library sends and answers
 does not change.
 
