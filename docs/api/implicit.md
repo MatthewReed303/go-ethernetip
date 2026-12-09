@@ -175,6 +175,19 @@ type Config struct {
 
 Config describes one I/O connection as seen from one end. "Produce" is the direction this end sends, "consume" the one it receives: for an originator O->T and T->O, for a target the reverse.
 
+### type Conn
+
+```go
+type Conn interface {
+	ReadFromUDPAddrPort(b []byte) (n int, addr netip.AddrPort, err error)
+	WriteToUDPAddrPort(b []byte, addr netip.AddrPort) (int, error)
+	LocalAddr() net.Addr
+	Close() error
+}
+```
+
+Conn is the socket of an endpoint. A \*net.UDPConn is one; an application supplies another to share one UDP port between endpoints, of its process or of others (each routes the datagrams it receives with Decode and Endpoint.Consumes). The endpoint's receiving goroutine reads it, and the cyclic goroutines of its connections write it concurrently; Close makes a read in progress return an error that matches net.ErrClosed (past the bound of Close the receiving goroutine is counted as abandoned). A read returns one whole datagram and its sender. LocalAddr returns the address the endpoint's peers send to, a \*net.UDPAddr: a server announces its port in a Sockaddr Info item when it is not 2222.
+
 ### type Connection
 
 ```go
@@ -346,10 +359,10 @@ Listen opens an endpoint on a UDP address, "host:2222" or ":0" for any port.
 #### func NewEndpoint
 
 ```go
-func NewEndpoint(c *net.UDPConn, opts ...EndpointOption) *Endpoint
+func NewEndpoint(c Conn, opts ...EndpointOption) *Endpoint
 ```
 
-NewEndpoint returns an endpoint serving an open UDP socket. The endpoint owns it and closes it on Close.
+NewEndpoint returns an endpoint serving an open UDP socket, a \*net.UDPConn or a Conn of the application's. The endpoint owns it and closes it on Close.
 
 #### func (Endpoint) Abandoned
 
@@ -382,6 +395,14 @@ func (e *Endpoint) Connections() int
 ```
 
 Connections returns the number of open consuming connections on the endpoint.
+
+#### func (Endpoint) Consumes
+
+```go
+func (e *Endpoint) Consumes(id uint32) bool
+```
+
+Consumes reports whether a connection of the endpoint consumes the datagrams that carry the connection ID id: those the endpoint hands to a connection rather than dropping as DropUnknownConnection. A Conn that shares its port with other endpoints routes each datagram it receives with it, from the ID Decode gives. It is safe to call from the Conn's ReadFromUDPAddrPort.
 
 #### func (Endpoint) LocalAddr
 
@@ -568,6 +589,19 @@ func (m Message) Encode() ([]byte, error)
 ```
 
 Encode returns the datagram: a common packet format of a sequenced address item and a connected data item.
+
+### type MulticastConn
+
+```go
+type MulticastConn interface {
+	Conn
+	JoinGroup(group, ifaddr netip.Addr) error
+	LeaveGroup(group, ifaddr netip.Addr) error
+	SetMulticastInterface(ifaddr netip.Addr) error
+}
+```
+
+MulticastConn is a Conn that joins multicast groups and chooses the interface of its multicast datagrams itself. An endpoint on a \*net.UDPConn sets those socket options; an endpoint on another Conn calls these methods, and opens no multicast connection when its Conn is not a MulticastConn (ErrUnsupported). The address ifaddr is an interface's IPv4 address, or 0.0.0.0 for the system's choice. The endpoint counts its joins: it joins a group on an interface once and leaves it when its last connection on it closes; Close of the Conn leaves the groups still joined.
 
 ### type Payload
 
