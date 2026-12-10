@@ -4,6 +4,7 @@ package implicit
 
 import (
 	"errors"
+	"io"
 	"net"
 	"net/netip"
 	"slices"
@@ -208,4 +209,53 @@ func loopbackInterface(t *testing.T) *net.Interface {
 	}
 	t.Skip("no loopback interface with 127.0.0.1")
 	return nil
+}
+
+// TestCloseLeavesGroupsOfMulticastConn: Close of an endpoint leaves the
+// groups its connections still hold on a MulticastConn, whose socket may
+// outlive the endpoint, before it closes the Conn.
+func TestCloseLeavesGroupsOfMulticastConn(t *testing.T) {
+	g := &groupConn{plainConn: newPlainConn(t)}
+	lo := loopbackInterface(t)
+	e := NewEndpoint(g, WithMulticastInterface(lo))
+	group := netip.MustParseAddr("239.192.13.42")
+	open(t, e, Config{ConsumedID: 1, Group: group})
+	open(t, e, Config{ConsumedID: 2, Group: group})
+	if err := e.Close(); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"interface 127.0.0.1", "join 239.192.13.42 127.0.0.1", "leave 239.192.13.42 127.0.0.1"}
+	if got := g.recorded(); !slices.Equal(got, want) {
+		t.Errorf("calls = %q, want %q", got, want)
+	}
+	if a := e.Abandoned(); a != 0 {
+		t.Errorf("Abandoned = %d", a)
+	}
+}
+
+// eofConn is a Conn whose reads end with io.EOF once it is closed, not
+// with net.ErrClosed.
+type eofConn struct {
+	*plainConn
+}
+
+func (c eofConn) ReadFromUDPAddrPort(b []byte) (int, netip.AddrPort, error) {
+	n, a, err := c.plainConn.ReadFromUDPAddrPort(b)
+	if errors.Is(err, net.ErrClosed) {
+		return 0, netip.AddrPort{}, io.EOF
+	}
+	return n, a, err
+}
+
+// TestCloseOfConnWithOtherError: the receiving goroutine of an endpoint
+// whose Conn reports its end with another error than net.ErrClosed ends at
+// Close and is not abandoned.
+func TestCloseOfConnWithOtherError(t *testing.T) {
+	e := NewEndpoint(eofConn{newPlainConn(t)}, WithCloseTimeout(time.Second))
+	if err := e.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if a := e.Abandoned(); a != 0 {
+		t.Errorf("Abandoned = %d, want 0: the receiving goroutine did not end", a)
+	}
 }

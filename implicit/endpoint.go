@@ -206,9 +206,13 @@ func Listen(addr string, opts ...EndpointOption) (*Endpoint, error) {
 // or of others (each routes the datagrams it receives with Decode and
 // Endpoint.Consumes). The endpoint's receiving goroutine reads it, and the
 // cyclic goroutines of its connections write it concurrently; Close makes a
-// read in progress return an error that matches net.ErrClosed (past the
-// bound of Close the receiving goroutine is counted as abandoned). A read
-// returns one whole datagram and its sender. LocalAddr returns the address
+// read in progress return (an error that matches net.ErrClosed, or any
+// error once the endpoint is closing; past the bound of Close the receiving
+// goroutine is counted as abandoned). A read
+// returns one whole datagram and its sender. The endpoint calls the
+// methods as a socket's, on the goroutine that needs them (that of Open,
+// Close or Shutdown included): they must return promptly and must not call
+// the endpoint's Close or Shutdown. LocalAddr returns the address
 // the endpoint's peers send to, a *net.UDPAddr: a server announces its port
 // in a Sockaddr Info item when it is not 2222.
 type Conn interface {
@@ -225,8 +229,8 @@ type Conn interface {
 // MulticastConn (ErrUnsupported). The address ifaddr is an interface's IPv4
 // address, or 0.0.0.0 for the system's choice. The endpoint counts its
 // joins: it joins a group on an interface once and leaves it when its last
-// connection on it closes; Close of the Conn leaves the groups still
-// joined.
+// connection on it closes, and Close of the endpoint leaves the groups it
+// still holds before it closes the Conn.
 type MulticastConn interface {
 	Conn
 	JoinGroup(group, ifaddr netip.Addr) error
@@ -320,7 +324,9 @@ func (e *Endpoint) Close() error {
 // error that matches ethernetip.ErrClosed and the error of the bound that
 // ended, when one did, with their number; otherwise the error of closing
 // the socket. Shutdown runs no application code on its caller. Shutdown
-// and Close are idempotent.
+// and Close are idempotent. The methods of a Conn of the application's
+// (LeaveGroup, Close) are its socket's, not application callbacks: they
+// run on the caller, and must return promptly.
 func (e *Endpoint) Shutdown(ctx context.Context) error {
 	n, cause, err := e.shutdown(ctx)
 	if n > 0 {
@@ -356,10 +362,23 @@ func (e *Endpoint) shutdown(ctx context.Context) (n uint64, cause, err error) {
 	for c := range e.all {
 		conns = append(conns, c)
 	}
+	joined := e.groups
 	e.groups = map[membership]int{}
 	e.mu.Unlock()
 	for _, c := range conns {
 		n += c.close(ctx)
+	}
+	// Closing a socket of its own drops its memberships; a MulticastConn
+	// may share its socket with other endpoints, so the endpoint leaves
+	// the groups it still holds on it.
+	if mc, ok := e.conn.(MulticastConn); ok {
+		if _, isUDP := e.conn.(*net.UDPConn); !isUDP {
+			for m := range joined {
+				if lerr := mc.LeaveGroup(m.group, m.ifaddr); lerr != nil {
+					e.laneLog.Warn("multicast group not left", "group", m.group, "err", lerr)
+				}
+			}
+		}
 	}
 	err = e.conn.Close()
 	n += uint64(e.wg.Wait(ctx))
@@ -431,7 +450,9 @@ func (e *Endpoint) receive(c datagramReader, w *workers.Worker) {
 	for {
 		n, from, err := c.ReadFromUDPAddrPort(buf)
 		if err != nil {
-			if errors.Is(err, net.ErrClosed) {
+			if errors.Is(err, net.ErrClosed) || e.isClosed() {
+				// A Conn of the application's may report its end with
+				// another error.
 				return
 			}
 			var ne net.Error
@@ -450,6 +471,13 @@ func (e *Endpoint) receive(c datagramReader, w *workers.Worker) {
 		burst = 0
 		e.handle(from, buf[:n])
 	}
+}
+
+// isClosed reports whether Close or Shutdown was called.
+func (e *Endpoint) isClosed() bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.closed
 }
 
 func (e *Endpoint) handle(from netip.AddrPort, b []byte) {
